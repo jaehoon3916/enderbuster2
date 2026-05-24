@@ -1,0 +1,60 @@
+{
+  "name": "cave_multi_enemy_combat",
+  "goal": "survive and defeat multiple enemies in a narrow space",
+  "type": "composite",
+  "status": "verified",
+  "version": 1,
+  "trigger": {
+    "all": [
+      { "enemy_count": { "gte": 2 } },
+      { "passable_directions": { "lte": 3 } }
+    ]
+  },
+  "steps": [
+    {
+      "skill": "equipSword",
+      "until": { "equipped_weapon": { "neq": "" } },
+      "timeout_sec": 4,
+      "on_failure": "continue_next"
+    },
+    {
+      "skill": "avoidEnemy",
+      "until": { "nearest_enemy_distance": { "gte": 8 } },
+      "timeout_sec": 8,
+      "on_failure": "abort_to_fallback"
+    },
+    {
+      "skill": "eatAnyFood",
+      "until": { "hp_ratio": { "gte": 0.7 } },
+      "timeout_sec": 6,
+      "on_failure": "continue_next"
+    },
+    {
+      "skill": "attackNearest",
+      "until": {
+        "any": [
+          { "enemy_count": { "eq": 0 } },
+          { "hp_ratio": { "lt": 0.3 } }
+        ]
+      },
+      "timeout_sec": 30,
+      "on_failure": "abort_to_fallback"
+    }
+  ],
+  "loop": {
+    "repeat_until": { "enemy_count": { "eq": 0 } },
+    "max_iterations": 5
+  },
+  "fallback": {
+    "condition": { "hp_ratio": { "lt": 0.3 } },
+    "skill": "avoidEnemy"
+  },
+  "success_condition": {
+    "all": [
+      { "enemy_count": { "eq": 0 } },
+      { "hp_ratio": { "gt": 0.0 } }
+    ]
+  },
+  "failure_condition": { "hp_ratio": { "lte": 0.0 } },
+  "interrupt_condition": { "hp_ratio": { "lt": 0.15 } }
+}
