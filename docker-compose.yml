@@ -1,0 +1,10 @@
+services:
+  odyssey:
+    build: .
+    network_mode: host
+    volumes:
+      - ./Odyssey/conf:/app/conf
+      - ./Odyssey/extension/logs:/app/extension/logs
+      - ./Odyssey/extension/composite_skills:/app/extension/composite_skills
+    stdin_open: true
+    tty: true

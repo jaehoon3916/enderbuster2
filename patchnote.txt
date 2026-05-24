@@ -1,0 +1,265 @@
+================================================================
+ODYSSEY EXTENSION: Experience-Driven Composite Skill Builder
+Build Plan / Patch Notes
+================================================================
+
+----------------------------------------------------------------
+OVERVIEW
+----------------------------------------------------------------
+
+기존 Odyssey 위에 플러그인 형태로 붙이는 확장 모듈.
+핵심: 실패 상황에서 LLM이 기존 스킬을 조합한 JSON 레시피를 생성하고,
+      검증 후 스킬 라이브러리에 등록. 경험이 쌓일수록 스킬이 고수준으로 성장.
+
+LLM 역할 제한:
+  - composite skill JSON 레시피만 출력
+  - Mineflayer 코드 / 저수준 액션 코드 절대 생성 안 함
+  - 백본 모델: LLaMA (기존 Odyssey와 동일)
+
+Odyssey에서 교체되는 것:
+  - critic_agent → reflector_agent
+
+Odyssey에서 추가되는 것:
+  - trajectory_logger
+  - experience_store
+  - skill_composer
+  - skill_validator (static + tentative 배포)
+  - condition_evaluator
+  - composite_skill_executor
+
+----------------------------------------------------------------
+DESIGN DECISIONS
+----------------------------------------------------------------
+
+[조건식]
+  - 문자열 파싱 X
+  - 구조화 JSON 조건 사용
+    예: { "any": [ { "hp_ratio": { "lt": 0.3 } }, { "enemy_count": { "eq": 0 } } ] }
+  - 고정 변수 목록(~20개)만 허용, Odyssey 이벤트 딕셔너리에서 직접 추출
+  - terrain 라벨 X → passable_directions(voxels에서 계산)로 대체
+
+[스킬 생성 / 수정 규칙]
+  - NeedNewSkillScore 공식 X (폐기)
+  - FEEDBACK_ONLY / PATCH_EXISTING 카테고리 폐기
+  - 성공한 스킬은 절대 수정하지 않음 → CREATE_NEW (새 이름)
+  - 한 번도 성공 못 한 스킬만 덮어씀 → OVERWRITE (같은 이름)
+  - 목표가 유효한 한 계속 재시도 (deprecated 처리 X)
+
+[경험 저장]
+  - 자연어 trace X
+  - 구조화 state snapshot으로 저장
+  - 유사 경험 검색: 수치 벡터 거리 계산
+
+[런타임 검증]
+  - 별도 테스트 서버 X
+  - tentative 등록 → 실전 실행 → baseline 대비 측정 → 승격
+
+[중간 실패 처리]
+  - 복합 스킬 각 step에 on_failure 핸들러
+  - 옵션: continue_next / retry_once / abort_to_fallback
+
+----------------------------------------------------------------
+REFLECTOR DECISION LOGIC
+----------------------------------------------------------------
+
+if outcome == success:
+    → SUCCESS_KEEP
+
+if outcome == failure:
+    if experience_store.has_any_success(skill_used):
+        → CREATE_NEW  (성공 기록 있음 → 건드리지 말고 새 이름으로)
+    else:
+        → OVERWRITE   (한 번도 성공 못 함 → 같은 이름으로 덮어쓰기)
+
+* LLM output과 무관하게 has_any_success 규칙 코드에서 강제 적용
+
+----------------------------------------------------------------
+STATE VARIABLE VOCABULARY
+----------------------------------------------------------------
+
+hp_ratio                  status.health / 20.0
+food_ratio                status.food / 20.0
+enemy_count               status.entities 중 hostile 개수
+nearest_enemy_distance    status.entities 중 최소 거리
+passable_directions       voxels 기준 이동 가능한 방향 수 (0~6)
+equipped_weapon           status.equipment[4] (hand slot)
+food_count                inventory 음식 아이템 총합
+arrow_count               inventory.arrow
+is_daytime                timeOfDay in (sunrise, day, noon, sunset)
+is_underground            status.position.y < 60
+inventory_used            bot.inventoryUsed()
+
+----------------------------------------------------------------
+COMPOSITE SKILL SCHEMA
+----------------------------------------------------------------
+
+{
+  "name": string,
+  "goal": string,
+  "type": "composite",
+  "status": "tentative" | "verified",
+  "version": int,
+  "trigger": { <condition_object> },
+  "steps": [
+    {
+      "skill": string,
+      "until": <condition_object>,
+      "timeout_sec": number,
+      "on_failure": "continue_next" | "retry_once" | "abort_to_fallback"
+    }
+  ],
+  "loop": { "repeat_until": <condition_object>, "max_iterations": int },
+  "fallback": { "condition": <condition_object>, "skill": string },
+  "success_condition": <condition_object>,
+  "failure_condition": <condition_object>,
+  "interrupt_condition": <condition_object>
+}
+
+condition_object:
+  { "<var>": { "gt"|"gte"|"lt"|"lte"|"eq"|"neq": <value> } }
+  { "all": [ ... ] }
+  { "any": [ ... ] }
+  { "not": <condition_object> }
+
+----------------------------------------------------------------
+EPISODE RECORD SCHEMA
+----------------------------------------------------------------
+
+{
+  "episode_id": string,
+  "timestamp": string,
+  "goal": string,
+  "skill_used": string,
+  "outcome": "success" | "failure" | "interrupted" | "timeout",
+  "failure_step": string | null,
+  "state_before": { <state variables> },
+  "state_after":  { <state variables> },
+  "metrics": { "hp_delta": float, "enemies_killed": int, "survived": bool },
+  "trace": [ string, ... ],
+  "reason": string
+}
+
+----------------------------------------------------------------
+REFLECTOR OUTPUT SCHEMA
+----------------------------------------------------------------
+
+{
+  "decision": "SUCCESS_KEEP" | "CREATE_NEW" | "OVERWRITE",
+  "root_cause": string,
+  "failure_step": string | null
+}
+
+----------------------------------------------------------------
+DIRECTORY STRUCTURE
+----------------------------------------------------------------
+
+Odyssey/
+  extension/
+    extension_loop.py           메인 진입점 (ExtensionLoop)
+
+    skill_registry/
+      base_skill.py             SkillStep / CompositeSkillSpec / SkillResult
+      skill_registry.py         primitive(JS) + composite(JSON) 통합 관리
+      skill_schema.py           JSON recipe static validation
+
+    execution/
+      condition_evaluator.py    STATE_EXTRACTORS + evaluate_condition
+      composite_executor.py     step 실행 / on_failure / loop / fallback
+      trajectory_logger.py      episode record JSON 저장
+
+    reflection/
+      reflector.py              LLaMA 호출 → decision 파싱
+      decision_gate.py          reflection → composer → register 라우팅
+
+    composition/
+      skill_retriever.py        trigger 조건 매칭으로 스킬 선택
+      skill_composer.py         LLaMA 호출 → JSON recipe 생성
+      skill_validator.py        static validation
+
+    memory/
+      experience_store.py       has_any_success / find_similar / failure_summary
+
+    composite_skills/           JSON 레시피 파일 저장 위치
+
+----------------------------------------------------------------
+MVP STAGES
+----------------------------------------------------------------
+
+MVP 1: Composite Skill Executor
+  목표: 손으로 작성한 JSON 스킬 실행
+  파일: base_skill, skill_registry, condition_evaluator,
+        composite_executor, trajectory_logger
+
+MVP 2: Reflector
+  목표: 실행 결과 보고 decision 출력
+  파일: reflector, decision_gate, experience_store
+
+MVP 3: Skill Composer + Static Validator
+  목표: CREATE_NEW / OVERWRITE 시 레시피 자동 생성 + 검증
+  파일: skill_composer, skill_validator, skill_retriever
+
+MVP 4: Tentative 배포 + 모니터링
+  목표: 생성된 스킬 실전 배포 → 자동 승격
+
+MVP 5: Odyssey 완전 통합
+  목표: critic_agent 완전 교체, 경험 기반 라이브러리 자동 성장
+
+----------------------------------------------------------------
+EVALUATION
+----------------------------------------------------------------
+
+Baseline A: Odyssey 기본 (고정 스킬 선택)
+Baseline B: 손으로 짠 단일 combat FSM
+Ours:       경험 기반 composite skill 자동 생성
+
+측정 지표:
+  win_rate, survival_rate, avg_hp_remaining, avg_damage_taken,
+  반복 실패 횟수 감소율, 생성 스킬 수, 검증 통과율, 재사용률
+
+----------------------------------------------------------------
+KEY PRINCIPLES
+----------------------------------------------------------------
+
+1. LLM은 JSON 레시피만 출력, 저수준 코드 생성 금지
+2. 성공한 스킬은 절대 수정하지 않음 (CREATE_NEW)
+3. 한 번도 성공 못 한 스킬만 덮어씀 (OVERWRITE)
+4. 안전장치는 static validation + tentative 모니터링
+5. 경험은 구조화 스냅샷으로 저장, 자연어 추상화 X
+6. 조건식은 고정 변수 + 구조화 JSON만 허용
+7. 중간 실패는 step별 on_failure로 처리
+8. 스킬 라이브러리는 primitive → composite → goal-level 순서로 성장
+
+----------------------------------------------------------------
+CHANGELOG
+----------------------------------------------------------------
+
+[2026-05-24] MVP 1-3 초기 구현
+
+  신규 생성:
+    extension/__init__.py
+    extension/extension_loop.py
+    extension/skill_registry/__init__.py
+    extension/skill_registry/base_skill.py
+    extension/skill_registry/skill_registry.py
+    extension/skill_registry/skill_schema.py
+    extension/execution/__init__.py
+    extension/execution/condition_evaluator.py
+    extension/execution/composite_executor.py
+    extension/execution/trajectory_logger.py
+    extension/reflection/__init__.py
+    extension/reflection/reflector.py
+    extension/reflection/decision_gate.py
+    extension/composition/__init__.py
+    extension/composition/skill_validator.py
+    extension/composition/skill_composer.py
+    extension/composition/skill_retriever.py
+    extension/memory/__init__.py
+    extension/memory/experience_store.py
+    extension/composite_skills/example_cave_combat.json
+
+  mineflayer 환경 설치:
+    npm install 완료 (578 packages)
+    mineflayer-collectblock npx tsc 빌드 완료
+    CollectBlock.ts 타입 에러 3개 @ts-ignore로 수정
+
+================================================================
